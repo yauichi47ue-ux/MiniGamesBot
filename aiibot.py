@@ -127,9 +127,6 @@ def init_db():
             state TEXT, status TEXT, created REAL)""")
         conn.execute("""CREATE TABLE IF NOT EXISTS admin_users(
             user_id INTEGER PRIMARY KEY, added_by INTEGER NOT NULL, added_at REAL NOT NULL)""")
-        conn.execute("""CREATE TABLE IF NOT EXISTS admin_credentials(
-            user_id INTEGER PRIMARY KEY, salt TEXT NOT NULL, password_hash TEXT NOT NULL,
-            updated_at REAL NOT NULL)""")
         # Stop any unfinished chess/checkers matches from the older version.
         conn.execute("UPDATE matches SET status='removed' WHERE kind IN ('chess','checkers') AND status IN ('active','waiting')")
 
@@ -242,6 +239,254 @@ def game_buttons(g):
         return kb(rows)
     if kind == "word":
         alphabet = "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
+        used = set(d.get("used", []))
+        rows = [[(c.upper(), f"letter:{c}") for c in alphabet[i:i+7] if c not in used]
+                for i in range(0, len(alphabet), 7)]
+        rows.append([("🏳️ Сдаться", "surrender")])
+        return kb(rows)
+    if kind == "truth":
+        return kb([[("Правда", "answer:1"), ("Ложь", "answer:0")],
+                   [("🏳️ Сдаться", "surrender")]])
+    if kind == "character":
+        return kb([[(f"{i+1}. {a}", f"character_answer:{i}") for i, a in enumerate(d["options"])],
+                   [("💡 Подсказка", "hint"), ("✍️ Написать ответ", "textmode:character")],
+                   [("🏳️ Сдаться", "surrender")]])
+    if kind == "battleship":
+        # Каждый игрок видит статусы только своих выстрелов.
+        viewer = g.get("_render_uid", g["players"][0])
+        idx = g["players"].index(viewer) if viewer in g["players"] else 0
+        shots = set(d.get("shots", [[], []])[idx])
+        hits = set(d.get("hits", [[], []])[idx])
+        rows = []
+        for r in range(4):
+            row = []
+            for c in range(4):
+                cell = f"{chr(65+c)}{r+1}"
+                label = "💥" if cell in hits else "❌" if cell in shots else cell
+                row.append((label, f"shot:{cell}"))
+            rows.append(row)
+        rows.append([("🏳️ Сдаться", "surrender")])
+        return kb(rows)
+    if kind == "durak":
+        idx = g["players"].index(g.get("_render_uid", g["players"][0]))
+        hand = d["hands"][idx]
+        rows = [[(hand[i], f"durak:card:{i}") for i in range(j, min(j+4, len(hand)))]
+                for j in range(0, len(hand), 4)]
+        if d["phase"] == "defend" and idx == d["defender"]:
+            rows.append([("🙅 Взять карты", "durak:take")])
+        if d["phase"] == "attack" and idx == d["attacker"] and d["table"]:
+            rows.append([("➡️ Завершить атаку", "durak:end")])
+        rows.append([("🏳️ Сдаться", "surrender")])
+        return kb(rows)
+    if kind == "reaction":
+        return kb([[("⚡ Я готов!", "reaction_ready")], [("🏳️ Сдаться", "surrender")]])
+    if kind == "chess":
+        if chess is None:
+            return kb([[ ("Установи python-chess", "howto")]])
+        board = chess.Board(d["fen"])
+        selected = d.get("selected")
+        legal_to = set()
+        if selected:
+            legal_to = {m.to_square for m in board.legal_moves if m.from_square == chess.parse_square(selected)}
+        rows = []
+        for rank in range(7, -1, -1):
+            row = []
+            for file in range(8):
+                sq = chess.square(file, rank)
+                piece = board.piece_at(sq)
+                label = piece.unicode_symbol() if piece else "·"
+                if selected == chess.square_name(sq): label = "🟨" + label
+                elif sq in legal_to: label = "🟢" + label
+                row.append((label, f"sq:{chess.square_name(sq)}"))
+            rows.append(row)
+        rows.append([("🏳️ Сдаться", "surrender")])
+        return kb(rows)
+    if kind == "checkers":
+        board = d["board"]
+        selected = d.get("selected")
+        moves = checkers_all_moves(board, 0 if g.get("turn") == g["players"][0] else 1)
+        legal_to = {m[0] for m in moves.get(selected, [])} if selected is not None else set()
+        rows = []
+        for r in range(8):
+            row = []
+            for c in range(8):
+                pos = r*8+c
+                piece = board[pos]
+                label = {"r":"🔴", "b":"⚫", "R":"🔴👑", "B":"⚫👑"}.get(piece, "⬛" if (r+c)%2 else "⬜")
+                if selected == pos: label = "🟨" + label
+                elif pos in legal_to: label = "🟢"
+                row.append((label, f"sq:{pos}"))
+            rows.append(row)
+        rows.append([("🏳️ Сдаться", "surrender")])
+        return kb(rows)
+    if kind == "connect4":
+        board = d["board"]
+        rows = []
+        for r in range(6):
+            rows.append([(board[r*7+c] or "⚪", f"drop:{c}") for c in range(7)])
+        rows.append([(f"⬇️ {c+1}", f"drop:{c}") for c in range(7)])
+        rows.append([("🏳️ Сдаться", "surrender")])
+        return kb(rows)
+    return kb([[("🏳️ Сдаться", "surrender")]])
+
+def checkers_all_moves(board, player):
+    """Russian-style draughts moves with flying kings and mandatory captures."""
+    own = ("r", "R") if player == 0 else ("b", "B")
+    enemy = ("b", "B") if player == 0 else ("r", "R")
+    dirs = [(-1,-1),(-1,1),(1,-1),(1,1)]
+    captures = {}
+    normal = {}
+    for pos, piece in enumerate(board):
+        if piece not in own: continue
+        r, c = divmod(pos, 8)
+        is_king = piece.isupper()
+        forward = -1 if piece.lower() == "r" else 1
+        if is_king:
+            for dr, dc in dirs:
+                rr, cc = r+dr, c+dc
+                while 0 <= rr < 8 and 0 <= cc < 8 and not board[rr*8+cc]:
+                    normal.setdefault(pos, []).append((rr*8+cc, []))
+                    rr += dr; cc += dc
+        else:
+            for dc in (-1,1):
+                rr, cc = r+forward, c+dc
+                if 0 <= rr < 8 and 0 <= cc < 8 and not board[rr*8+cc]:
+                    normal.setdefault(pos, []).append((rr*8+cc, []))
+        # Captures: men capture in all four directions; kings may fly beyond victim.
+        for dr, dc in dirs:
+            rr, cc = r+dr, c+dc
+            victim = None
+            while 0 <= rr < 8 and 0 <= cc < 8:
+                at = rr*8+cc
+                if board[at] in own: break
+                if board[at] in enemy:
+                    if victim is not None: break
+                    victim = at
+                elif victim is not None:
+                    captures.setdefault(pos, []).append((at, [victim]))
+                    if not is_king: break
+                rr += dr; cc += dc
+    return captures if captures else normal
+
+def checkers_has_capture(board, player, pos):
+    own = ("r", "R") if player == 0 else ("b", "B")
+    enemy = ("b", "B") if player == 0 else ("r", "R")
+    r,c = divmod(pos,8)
+    for dr,dc in [(-1,-1),(-1,1),(1,-1),(1,1)]:
+        rr,cc=r+dr,c+dc; victim=False
+        while 0<=rr<8 and 0<=cc<8:
+            v=board[rr*8+cc]
+            if v in own: break
+            if v in enemy:
+                if victim: break
+                victim=True
+            elif victim:
+                return True
+            rr+=dr; cc+=dc
+    return False
+
+def connect4_winner(board, pos):
+    token = board[pos]
+    r,c=divmod(pos,7)
+    for dr,dc in [(0,1),(1,0),(1,1),(1,-1)]:
+        count=1
+        for sign in (-1,1):
+            rr,cc=r+dr*sign,c+dc*sign
+            while 0<=rr<6 and 0<=cc<7 and board[rr*7+cc]==token:
+                count+=1; rr+=dr*sign; cc+=dc*sign
+        if count>=4: return True
+    return False
+
+
+
+def _durak_rank(card):
+    return ["6","7","8","9","10","J","Q","K","A"].index(card[:-1])
+
+def _durak_beats(card, attack, trump):
+    r1, s1 = card[:-1], card[-1]
+    r2, s2 = attack[:-1], attack[-1]
+    if s1 == s2:
+        return _durak_rank(card) > _durak_rank(attack)
+    return s1 == trump and s2 != trump
+
+def _durak_refill(g):
+    d = g["data"]
+    for idx in (d["attacker"], d["defender"]):
+        while len(d["hands"][idx]) < 6 and d["deck"]:
+            d["hands"][idx].append(d["deck"].pop(0))
+
+def _durak_check_over(g):
+    d = g["data"]
+    if d["deck"]:
+        return None, False
+    empty = [i for i,h in enumerate(d["hands"]) if not h]
+    if len(empty) == 2:
+        return None, True
+    if len(empty) == 1:
+        return g["players"][empty[0]], False
+    return None, False
+
+def _durak_end_round(g, defended):
+    d = g["data"]
+    if not defended:
+        defender = d["defender"]
+        d["hands"][defender].extend([x for pair in d["table"] for x in pair if x])
+        d["table"] = []
+    else:
+        d["table"] = []
+        d["attacker"], d["defender"] = d["defender"], d["attacker"]
+    _durak_refill(g)
+    d["phase"] = "attack"
+    g["turn"] = g["players"][d["attacker"]]
+    return _durak_check_over(g)
+
+async def _durak_action(context, g, idx, action):
+    d = g["data"]
+    hand = d["hands"][idx]
+    if action == "take":
+        if idx != d["defender"] or d["phase"] != "defend":
+            return None, False, "Сейчас нельзя брать карты."
+        winner, draw = _durak_end_round(g, False)
+        return winner, draw, "Защищающийся забрал карты."
+    if action == "end":
+        if idx != d["attacker"] or d["phase"] != "attack" or not d["table"] or any(not b for _,b in d["table"]):
+            return None, False, "Нельзя завершить атаку сейчас."
+        winner, draw = _durak_end_round(g, True)
+        return winner, draw, "Атака завершена. Роли поменялись."
+    try:
+        card_index = int(action)
+        card = hand[card_index]
+    except (ValueError, IndexError):
+        return None, False, "Эта карта уже недоступна."
+    if d["phase"] == "attack" and idx == d["attacker"]:
+        if len(d["table"]) >= min(6, len(d["hands"][d["defender"]]) + len(d["table"])):
+            return None, False, "На столе уже достаточно карт."
+        ranks = {x[:-1] for pair in d["table"] for x in pair if x}
+        if d["table"] and card[:-1] not in ranks:
+            return None, False, "Можно подкинуть только карту того же достоинства."
+        hand.pop(card_index)
+        d["table"].append([card, None])
+        d["phase"] = "defend"
+        g["turn"] = g["players"][d["defender"]]
+        return None, False, f"Атака картой {card}."
+    if d["phase"] == "defend" and idx == d["defender"]:
+        target = next((i for i, pair in enumerate(d["table"]) if pair[1] is None), None)
+        if target is None:
+            return None, False, "Нет карты, которую нужно побить."
+        if not _durak_beats(card, d["table"][target][0], d["trump"]):
+            return None, False, "Эта карта не бьёт атакующую."
+        hand.pop(card_index)
+        d["table"][target][1] = card
+        if all(pair[1] for pair in d["table"]):
+            d["phase"] = "attack"
+            g["turn"] = g["players"][d["attacker"]]
+        else:
+            g["turn"] = g["players"][d["defender"]]
+        return None, False, f"Карта {card} побила атакующую."
+    return None, False, "Сейчас не твой ход."
+
+async def robot_turn(context, g):
+    """One automatic move юя"
         used = set(d.get("used", []))
         rows = [[(c.upper(), f"letter:{c}") for c in alphabet[i:i+7] if c not in used]
                 for i in range(0, len(alphabet), 7)]
